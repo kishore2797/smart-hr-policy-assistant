@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -7,9 +8,22 @@ import os
 import uuid
 import time
 import json
+import re
+import math
+from collections import Counter
 from dotenv import load_dotenv
 
 load_dotenv()
+
+MIN_CITATION_SCORE = float(os.environ.get("MIN_CITATION_SCORE", "0.15"))
+POLICY_NOT_FOUND_MESSAGE = os.environ.get("POLICY_NOT_FOUND_MESSAGE", "Not found in policy")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    initialize_sample_policies()
+    yield
+
 
 app = FastAPI(
     title="Smart HR Policy Assistant API",
@@ -17,13 +31,15 @@ app = FastAPI(
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 # CORS
+_cors_origins = [origin.strip() for origin in os.environ.get("CORS_ORIGINS", "*").split(",") if origin.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_origins != ["*"],
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"],
     allow_headers=["*"],
 )
@@ -242,14 +258,17 @@ SENSITIVE_KEYWORDS = [
     "wrongful termination", "grievance",
 ]
 
-# ─── Helper: Cosine Similarity (simple keyword-based for demo) ─
-import re
-import math
-from collections import Counter
+# ─── Helper: Cosine Similarity with Stopword Filtering ───────
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
+    "from", "how", "i", "if", "in", "is", "it", "many", "may", "me", "my", "of",
+    "on", "or", "our", "the", "this", "to", "what", "when", "where", "which",
+    "who", "will", "with", "would", "you", "your",
+}
 
 
 def text_to_vector(text: str) -> Counter:
-    words = re.findall(r'\w+', text.lower())
+    words = [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in _STOPWORDS and len(w) > 1]
     return Counter(words)
 
 
@@ -266,19 +285,31 @@ def cosine_similarity(v1: Counter, v2: Counter) -> float:
 
 def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> List[str]:
     """Split text into overlapping chunks by character count."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be > 0")
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError("overlap must satisfy 0 <= overlap < chunk_size")
+    if not text.strip():
+        return []
+
     chunks = []
     start = 0
     while start < len(text):
-        end = start + chunk_size
-        chunk = text[start:end]
-        chunks.append(chunk.strip())
+        end = min(start + chunk_size, len(text))
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= len(text):
+            break
         start = end - overlap
-    return [c for c in chunks if c]
+    return chunks
 
 
 # ─── Initialize Vector Store with Sample Policies ────────────
 def initialize_sample_policies():
-    """Load sample policies into the vector store on startup."""
+    """Load sample policies into the vector store idempotently."""
+    documents.clear()
+    vector_store.clear()
     for policy in SAMPLE_POLICIES:
         doc_id = policy["id"]
         documents.append({
@@ -305,21 +336,36 @@ def initialize_sample_policies():
 
 
 # ─── RAG Retrieval ────────────────────────────────────────────
-def retrieve_relevant_chunks(query: str, top_k: int = 5, category: Optional[str] = None) -> List[Dict]:
-    """Retrieve top-k relevant chunks from vector store using keyword similarity."""
+def retrieve_relevant_chunks(
+    query: str,
+    top_k: int = 5,
+    category: Optional[str] = None,
+    min_score: Optional[float] = None,
+) -> List[Dict]:
+    """Retrieve top-k relevant chunks passing similarity threshold."""
+    if not vector_store:
+        initialize_sample_policies()
+    if top_k <= 0 or not query.strip():
+        return []
+
+    threshold = MIN_CITATION_SCORE if min_score is None else min_score
     query_vec = text_to_vector(query)
+    if not query_vec:
+        return []
+
     scored = []
     for chunk in vector_store:
         if category and chunk.get("category") != category:
             continue
-        chunk_vec = text_to_vector(chunk["text"])
+        searchable = f"{chunk.get('title', '')} {chunk.get('section', '')} {chunk['text']}"
+        chunk_vec = text_to_vector(searchable)
         score = cosine_similarity(query_vec, chunk_vec)
-        scored.append((score, chunk))
+        if score >= threshold:
+            scored.append((score, chunk))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [
         {**chunk, "relevance_score": round(score, 4)}
         for score, chunk in scored[:top_k]
-        if score > 0.05
     ]
 
 
@@ -501,10 +547,7 @@ def generate_response(
                 )
 
     if not answer_parts:
-        answer_parts.append(
-            "I couldn't find a specific policy section that directly addresses your question. "
-            "Could you rephrase your question, or would you like me to connect you with an HR representative?"
-        )
+        answer_parts.append(POLICY_NOT_FOUND_MESSAGE)
 
     answer = "\n".join(answer_parts)
 
@@ -544,12 +587,7 @@ class FeedbackRequest(BaseModel):
 
 
 # ─── Routes ──────────────────────────────────────────────────
-
-@app.on_event("startup")
-async def startup_event():
-    initialize_sample_policies()
-    print(f"🚀 Smart HR Policy Assistant API starting up...")
-    print(f"📚 Loaded {len(documents)} policy documents with {len(vector_store)} chunks")
+initialize_sample_policies()
 
 
 @app.get("/")
@@ -695,6 +733,8 @@ async def get_chat_history(session_id: str):
 @app.post("/api/v1/chat/feedback")
 async def submit_feedback(request: FeedbackRequest):
     """Submit feedback on a chat response."""
+    if request.rating not in ("positive", "negative"):
+        raise HTTPException(status_code=400, detail="rating must be 'positive' or 'negative'")
     if request.rating == "positive":
         analytics["feedback_positive"] += 1
     else:
@@ -717,7 +757,6 @@ async def upload_document(
     try:
         import io
         text = ""
-        # Simple text extraction — in production use PyPDF2 or pdfplumber
         try:
             from PyPDF2 import PdfReader
             reader = PdfReader(io.BytesIO(content))
@@ -726,8 +765,9 @@ async def upload_document(
                 if page_text:
                     text += f"\n[Page {page_num + 1}]\n{page_text}"
         except ImportError:
-            # Fallback: treat as raw text for demo
             text = content.decode("utf-8", errors="ignore")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid or unreadable PDF: {exc}") from exc
 
         if not text.strip():
             raise HTTPException(status_code=400, detail="Could not extract text from PDF")

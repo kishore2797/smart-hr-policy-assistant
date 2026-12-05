@@ -1,6 +1,8 @@
-# 🏢 Smart HR Policy Assistant
+# Smart HR Policy Assistant
 
-> 🤖 **RAG + Agent** powered internal HR chatbot — answers policy, leave, benefits, and reimbursement questions from company documents and HRIS data. Instant, accurate, and always available.
+[![CI](https://github.com/kishore2797/smart-hr-policy-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/kishore2797/smart-hr-policy-assistant/actions/workflows/ci.yml)
+
+> **RAG + Agent** powered internal HR chatbot — answers policy, leave, benefits, and reimbursement questions from company documents and HRIS data with confidence-gated citations.
 
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
 ![Next.js](https://img.shields.io/badge/Next.js-000000?style=for-the-badge&logo=next.js&logoColor=white)
@@ -45,32 +47,16 @@
 
 ## 🏗️ Architecture
 
-```
-┌──────────────────────────────────────────────────────────┐
-│                  🖥️  Next.js Frontend                     │
-│  ┌───────────┐  ┌───────────────┐  ┌──────────────────┐  │
-│  │ 💬 Chat   │  │ 📄 PDF Upload │  │ 📊 Analytics     │  │
-│  └─────┬─────┘  └───────┬───────┘  └────────┬─────────┘  │
-└────────┼────────────────┼───────────────────┼─────────────┘
-         ▼                ▼                   ▼
-┌──────────────────────────────────────────────────────────┐
-│                  ⚡ FastAPI Backend                        │
-│                                                           │
-│  ┌─────────────┐  ┌───────────────┐  ┌────────────────┐  │
-│  │ 📚 RAG      │  │ 🤖 Agent      │  │ 📄 Document    │  │
-│  │  Retrieve   │  │  Tools (HRIS) │  │  Upload/Chunk  │  │
-│  │  + Rank     │  │               │  │                │  │
-│  └──────┬──────┘  └───────┬───────┘  └───────┬────────┘  │
-│         ▼                 ▼                   ▼           │
-│  ┌────────────────────────────────────────────────────┐   │
-│  │  🗄️ In-Memory Vector Store                         │   │
-│  │     Policy chunks + keyword embeddings             │   │
-│  └────────────────────────────────────────────────────┘   │
-│  ┌────────────────────────────────────────────────────┐   │
-│  │  👥 Mock HRIS Database                              │   │
-│  │     Employees, leave balances, benefits enrollment │   │
-│  └────────────────────────────────────────────────────┘   │
-└──────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+  UI["Next.js Frontend (Chat / PDF Upload / Analytics)"] -->|"HTTP REST /api/v1/*"| API["FastAPI Backend (backend/main.py)"]
+  API --> Gate{"Sensitive Topic?"}
+  Gate -->|"Yes"| Esc["Escalate to HRBP"]
+  Gate -->|"No"| Agent["HRIS Tool Router (leave / benefits / profile)"]
+  Gate -->|"No"| RAG["Stopword-Filtered Cosine Retriever (MIN_CITATION_SCORE)"]
+  RAG -->|"score >= threshold"| Answer["Grounded Answer + Citations"]
+  RAG -->|"below threshold & no HRIS match"| Fallback["Not found in policy"]
+  Agent --> Answer
 ```
 
 ---
@@ -99,12 +85,13 @@
 ### 1️⃣ Backend
 
 ```bash
+cp env.example .env
 cd backend
 pip install -r requirements.txt
-python main.py
+python3 main.py
 ```
 
-> 🟢 API starts at `http://localhost:8000` — visit `/docs` for interactive Swagger UI
+> API starts at `http://localhost:8000` — visit `/docs` for interactive Swagger UI
 
 ### 2️⃣ Frontend
 
@@ -114,7 +101,13 @@ npm install
 npm run dev
 ```
 
-> 🟢 App starts at `http://localhost:3000`
+> App starts at `http://localhost:3000`
+
+### 3️⃣ Offline Tests (Zero Paid API Keys)
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ---
 
@@ -174,8 +167,13 @@ smart-hr-policy-assistant/
 │   ├── main.py                    # FastAPI app — RAG, agent tools, endpoints
 │   ├── requirements.txt           # Python dependencies
 │   ├── render.yaml                # Render deployment config
-│   ├── .env.example               # Environment variables template
+│   ├── env.example                # Backend environment variables template
 │   └── .streamlit/                # Streamlit config (optional)
+│
+├── tests/
+│   └── test_assistant.py          # Offline unittest + TestClient suite
+│
+├── env.example                    # Root environment variables template
 │
 ├── 🖥️ frontend/
 │   ├── app/
